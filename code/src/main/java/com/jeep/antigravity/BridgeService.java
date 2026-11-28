@@ -104,8 +104,7 @@ public final class BridgeService extends Service {
             proc = null; // its watcher must not start another on the stopped worker
         }
         worker.shutdownNow();
-        int pid = userland.bridgePid();
-        if (pid > 0) userland.signalBridge(pid, 15);
+        int pid = userland.stopBridge(false);
         if (p != null) {
             if (pid > 0) p.destroy();
             else p.destroyForcibly();
@@ -160,23 +159,11 @@ public final class BridgeService extends Service {
             p = proc;
             proc = null;
         }
-        int pid = userland.bridgePid();
-        if (pid > 0) userland.signalBridge(pid, 15);
         if (p == null) {
-            if (pid <= 0) return;
-            try {
-                long end = System.currentTimeMillis() + 6_000;
-                while (System.currentTimeMillis() < end && userland.bridgePid() == pid) Thread.sleep(100);
-                if (userland.bridgePid() == pid) {
-                    userland.signalBridge(pid, 9);
-                    long killEnd = System.currentTimeMillis() + 2_000;
-                    while (System.currentTimeMillis() < killEnd && userland.bridgePid() == pid) Thread.sleep(100);
-                }
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
+            userland.stopBridge(true);
             return;
         }
+        int pid = userland.stopBridge(false);
         if (pid <= 0) {
             p.destroyForcibly();
             return;
@@ -220,6 +207,10 @@ public final class BridgeService extends Service {
         }
         log("the bridge exited with " + code);
         if (proc != p) return; // replaced or stopped on purpose
+        if (code != 0 && !Userland.hasRoot()) {
+            log("not restarting: root permission not granted");
+            return;
+        }
         long now = System.currentTimeMillis();
         int recent = 0;
         for (long t : deaths) if (now - t < 60_000) recent++;

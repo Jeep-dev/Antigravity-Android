@@ -537,13 +537,17 @@ final class Userland {
         return out != null && "0".equals(out.trim());
     }
 
+    List<String> command(String... args) throws IOException {
+        return command(false, args);
+    }
+
     /**
      * The native root chroot command running args (inside the userland, as real uid=0 in /root,
      * with no proot/ptrace); the host environment for it is in {@link #env(ProcessBuilder)}.
      */
-    List<String> command(String... args) throws IOException {
+    List<String> command(boolean checkRoot, String... args) throws IOException {
         prepare();
-        if (!hasRoot()) {
+        if (checkRoot && !hasRoot()) {
             throw new IOException("未获得 Root 权限：请在 KernelSU / SukiSU / Magisk 中授予本应用 Root 权限");
         }
         StringBuilder inner = new StringBuilder();
@@ -680,8 +684,7 @@ final class Userland {
                 + "    AGY_APP_UID=\"$APP_UID\" AGY_RUNTIME=chroot \\\n"
                 + "    /bin/sh -c 'cd /root && exec \"$@\"' -- \"$@\"\n"
                 + "fi\n";
-        replace(chrootExec, script);
-        chmod(chrootExec, 0755);
+        if (replace(chrootExec, script)) chmod(chrootExec, 0755);
     }
 
     /**
@@ -699,22 +702,10 @@ final class Userland {
             }
         }
         replace(new File(dir, "android.env"), env.toString());
-        File rish = new File(rootfs, "usr/local/bin/rish");
-        File rishPart = new File(rish.getPath() + ".part");
-        write(rishPart, "#!/bin/sh\n"
+        installExecutable(new File(rootfs, "usr/local/bin/rish"), "#!/bin/sh\n"
                 + ". /opt/agyapp/android.env\n"
                 + "export PATH=\"/system/bin:/system/xbin:/vendor/bin:/data/adb/ksu/bin:/data/adb/ap/bin:$PATH\"\n"
                 + "exec /system/bin/sh \"$@\"\n");
-        try {
-            Os.chmod(rishPart.getPath(), 0755);
-        } catch (ErrnoException e) {
-            rishPart.delete();
-            throw new IOException(e);
-        }
-        if (!rishPart.renameTo(rish)) {
-            rishPart.delete();
-            throw new IOException("could not move " + rishPart + " in");
-        }
     }
 
     /** One at a time: the bridge's start and the terminal's may run together. */
@@ -765,27 +756,50 @@ final class Userland {
         String sock = UsbBridge.socketName(context);
         for (String[] tool : new String[][]{{"agy-usb.py", "agy-usb"}, {"agy-fastboot.py", "agy-fastboot"}}) {
             File script = new File(dir, tool[0]);
-            replace(script, read(context.getAssets().open(tool[0])));
-            chmod(script, 0755);
-            File binFile = new File(rootfs, "usr/local/bin/" + tool[1]);
-            File part = new File(binFile.getPath() + ".part");
-            write(part, "#!/bin/sh\n"
+            if (replace(script, read(context.getAssets().open(tool[0])))) chmod(script, 0755);
+            installExecutable(new File(rootfs, "usr/local/bin/" + tool[1]), "#!/bin/sh\n"
                     + "export AGY_USB_SOCKET=" + sock + "\n"
                     + "exec python3 /opt/agyapp/" + tool[0] + " \"$@\"\n");
-            try {
-                Os.chmod(part.getPath(), 0755);
-            } catch (ErrnoException e) {
-                part.delete();
-                throw new IOException(e);
-            }
-            if (!part.renameTo(binFile)) {
-                part.delete();
-                throw new IOException("could not move " + part + " in");
-            }
+        }
+    }
+
+    /** Atomically installs an executable script, skipping disk writes when already identical. */
+    private static void installExecutable(File dest, String text) throws IOException {
+        if (!java.nio.file.Files.isSymbolicLink(dest.toPath()) && dest.isFile() && dest.canExecute() && sameContent(dest, text)) {
+            return;
+        }
+        File part = new File(dest.getPath() + ".part");
+        write(part, text);
+        try {
+            Os.chmod(part.getPath(), 0755);
+        } catch (ErrnoException e) {
+            part.delete();
+            throw new IOException(e);
+        }
+        if (!part.renameTo(dest)) {
+            part.delete();
+            throw new IOException("could not move " + part + " in");
         }
     }
 
     // ---- files ----
+
+    private static boolean sameContent(File f, String text) {
+        byte[] want = text.getBytes(StandardCharsets.UTF_8);
+        if (f.length() != want.length) return false;
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[want.length];
+            int off = 0;
+            while (off < buf.length) {
+                int n = in.read(buf, off, buf.length - off);
+                if (n < 0) return false;
+                off += n;
+            }
+            return in.read() < 0 && java.util.Arrays.equals(buf, want);
+        } catch (IOException e) {
+            return false;
+        }
+    }
 
     static void write(File f, String text) throws IOException {
         mkdirs(f.getParentFile());
@@ -803,15 +817,18 @@ final class Userland {
     /**
      * Writes a file others read meanwhile (agy's settings): aside, then moved in, so it is
      * never seen half written. A symbolic link is written through, as it was.
+     * Returns true when the file was written, false when identical content was already present.
      */
-    static void replace(File f, String text) throws IOException {
-        if (java.nio.file.Files.isSymbolicLink(f.toPath())) { write(f, text); return; }
+    static boolean replace(File f, String text) throws IOException {
+        if (java.nio.file.Files.isSymbolicLink(f.toPath())) { write(f, text); return true; }
+        if (f.isFile() && sameContent(f, text)) return false;
         File part = new File(f.getPath() + ".part");
         write(part, text);
         if (!part.renameTo(f)) {
             part.delete();
             throw new IOException("could not replace " + f);
         }
+        return true;
     }
 
     static String read(InputStream in) throws IOException {
@@ -851,23 +868,47 @@ final class Userland {
         return f;
     }
 
-    /** The running bridge's pid (it writes it), or 0: none, or a process that got its pid since. */
-    int bridgePid() {
+    private int readBridgePid() {
         try {
             int pid = Integer.parseInt(read(new FileInputStream(file(HOME + "/.agyapp/bridge.pid"))).trim());
-            if (pid <= 0) return 0;
-            // Under root chroot the bridge runs as uid=0, so app uid cannot read /proc/<pid>/cmdline directly.
-            String out = suCapture("grep -a -q bridge.py /proc/" + pid + "/cmdline 2>/dev/null && echo ok", 3);
-            if (out != null && out.contains("ok")) return pid;
-            try {
-                String cmd = read(new FileInputStream("/proc/" + pid + "/cmdline"));
-                return cmd.contains("bridge.py") ? pid : 0;
-            } catch (IOException e) {
-                return 0;
-            }
+            return pid > 0 ? pid : 0;
         } catch (IOException | NumberFormatException e) {
             return 0;
         }
+    }
+
+    /** The running bridge's pid (it writes it), or 0: none, or a process that got its pid since. */
+    int bridgePid() {
+        int pid = readBridgePid();
+        if (pid <= 0) return 0;
+        // Under root chroot the bridge runs as uid=0, so app uid cannot read /proc/<pid>/cmdline directly.
+        String out = suCapture("grep -a -q bridge.py /proc/" + pid + "/cmdline 2>/dev/null && echo ok", 3);
+        if (out != null && out.contains("ok")) return pid;
+        try {
+            String cmd = read(new FileInputStream("/proc/" + pid + "/cmdline"));
+            return cmd.contains("bridge.py") ? pid : 0;
+        } catch (IOException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Stops the running bridge process (if bridge.pid still belongs to bridge.py) in one su call,
+     * returning its pid or 0 when none was running. When waitForExit is true, waits up to 6 s for
+     * SIGTERM before escalating to SIGKILL and waiting up to 2 s.
+     */
+    int stopBridge(boolean waitForExit) {
+        int pid = readBridgePid();
+        if (pid <= 0) return 0;
+        String check = "grep -a -q bridge.py /proc/" + pid + "/cmdline 2>/dev/null";
+        String script = check + " || exit 0; echo running; kill -15 " + pid + " 2>/dev/null || exit 0";
+        if (waitForExit) {
+            script += "; i=0; while [ $i -lt 60 ]; do " + check + " || exit 0; sleep 0.1; i=$((i+1)); done; "
+                    + "kill -9 " + pid + " 2>/dev/null || true; "
+                    + "i=0; while [ $i -lt 20 ]; do " + check + " || exit 0; sleep 0.1; i=$((i+1)); done";
+        }
+        String out = suCapture(script, waitForExit ? 12 : 4);
+        return out != null && out.contains("running") ? pid : 0;
     }
 
     /** Sends a POSIX signal to the running root bridge process. */

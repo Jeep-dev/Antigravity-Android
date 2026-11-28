@@ -81,7 +81,7 @@ public final class TerminalActivity extends Activity implements TerminalSessionC
         new Thread(() -> {
             List<String> cmd;
             try {
-                cmd = userland.command("/bin/bash", "-l");
+                cmd = userland.command(true, "/bin/bash", "-l");
             } catch (IOException e) {
                 main.post(() -> {
                     starting = false;

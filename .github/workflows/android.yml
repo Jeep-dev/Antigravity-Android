@@ -22,12 +22,11 @@ jobs:
         with:
           path: userland
           key: userland-${{ env.RUNTIME_ID }}
-      - name: Build the userland (Alpine, Python, proot)
+      - name: Build the userland (Alpine, Python)
         if: steps.userland.outputs.cache-hit != 'true'
         run: |
           mkdir -p userland
           sudo code/runtime/build-rootfs.sh aarch64 userland/rootfs.tar.xz
-          code/runtime/fetch-proot.sh userland
       - name: Publish the userland (once per userland)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -43,10 +42,9 @@ jobs:
               --prerelease --title "Antigravity app userland $RUNTIME_ID" \
               --notes "Alpine with Python and git, downloaded by the Antigravity app on first launch (agy itself is downloaded from Google then)."
           fi
-      - name: Put proot and the userland's address in the app
+      - name: Put the userland's address in the app
         run: |
           mkdir -p code/src/main/assets/runtime
-          for f in userland/*; do [ "$(basename "$f")" = rootfs.tar.xz ] || cp "$f" code/src/main/assets/runtime/; done
           echo "$RUNTIME_ID" > code/src/main/assets/runtime/id
           echo "https://github.com/$GITHUB_REPOSITORY/releases/download/runtime-$RUNTIME_ID/rootfs.tar.xz" > code/src/main/assets/runtime/rootfs.url
           sha256sum userland/rootfs.tar.xz | cut -d' ' -f1 > code/src/main/assets/runtime/rootfs.sha256
