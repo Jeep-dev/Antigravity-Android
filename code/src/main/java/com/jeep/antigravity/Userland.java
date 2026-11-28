@@ -636,6 +636,7 @@ final class Userland {
                 + "\n"
                 + "bind_dir /dev /dev\n"
                 + "bind_dir /dev/pts /dev/pts\n"
+                + "bind_dir /dev/binderfs /dev/binderfs\n"
                 + "bind_dir /proc /proc\n"
                 + "bind_dir /sys /sys\n"
                 + "mkdir -p \"$ROOTFS/dev/shm\" 2>/dev/null || true\n"
