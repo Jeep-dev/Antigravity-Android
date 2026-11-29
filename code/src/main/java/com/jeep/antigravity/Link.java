@@ -129,6 +129,7 @@ final class Link extends Part {
             agent.home = data.optString("home");
             agent.defaultCwd = data.optString("defaultCwd");
             for (Chat ch : app.chats.values()) if (ch.cwd == null || ch.cwd.isEmpty()) ch.cwd = agent.cwd.isEmpty() ? agent.defaultCwd : agent.cwd;
+            app.sender.opened(app.current);
             app.renderNow();
         });
         bridge.get("/config", (status, data) -> {
@@ -139,7 +140,6 @@ final class Link extends Part {
         app.renderNow();
         app.drawer.loadSessions();
         app.loadHistory(app.current);
-        app.voice.warm();
         if (app.appPage.keepAlive == AppPage.UNKNOWN) app.appPage.keepAlive(false); // once a run: the userland is there now
     }
 }

@@ -51,6 +51,7 @@ final class Bridge {
     private volatile String lastBridge;
     private final List<JSONObject> pending = new ArrayList<>();
     private boolean flushQueued;
+    private long lastFlushAt = -33;
     /** When this app last asked for the bridge to start: a start still under way is not repeated. */
     private volatile long startedAt;
     private volatile boolean closed;
@@ -494,21 +495,27 @@ final class Bridge {
 
     private void queue(JSONObject event) {
         if (closed) return;
+        long delay;
         synchronized (pending) {
             pending.add(event);
             if (flushQueued) return;
             flushQueued = true;
+            long elapsed = android.os.SystemClock.uptimeMillis() - lastFlushAt;
+            delay = elapsed >= 33 ? 0 : 33 - elapsed;
         }
-        ui.postDelayed(() -> {
+        Runnable flush = () -> {
             if (closed) return;
             List<JSONObject> batch;
             synchronized (pending) {
                 batch = new ArrayList<>(pending);
                 pending.clear();
                 flushQueued = false;
+                lastFlushAt = android.os.SystemClock.uptimeMillis();
             }
-            listener.events(batch);
-        }, 33);
+            if (!batch.isEmpty()) listener.events(batch);
+        };
+        if (delay == 0) ui.post(flush);
+        else ui.postDelayed(flush, delay);
     }
 
     void close() {

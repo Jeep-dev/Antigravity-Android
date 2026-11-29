@@ -133,7 +133,6 @@ public final class MainActivity extends Activity implements Bridge.Events {
     @Override protected void onResume() {
         super.onResume();
         link.resume();
-        voice.warm(); // the mic listens at once when pressed
         ui.removeCallbacks(ticker);
         ui.postDelayed(ticker, 120);
     }

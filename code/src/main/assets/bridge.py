@@ -35,7 +35,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 13  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 14  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -222,8 +222,11 @@ class Launch:
         if new['extraArgs'] != self.data['extraArgs']:
             extra_args(new['extraArgs'])
         write_json(LAUNCH_FILE, new)
+        changed_prompt = new['appendSystemPrompt'] != self.data['appendSystemPrompt']
         self.data = new
         self.gen += 1
+        if changed_prompt:
+            threading.Thread(target=clear_spare, args=(True,), daemon=True).start()
         agy.restart_when_idle('launch settings changed')
 
     def args(self):
@@ -1092,6 +1095,7 @@ class Agy:
                     self.failures += 1
                     self.retry_at = time.time() + min(300, 5 * 2 ** self.failures)
             waiting = [self.pending.pop(k) for k in list(self.pending) if self.pending[k].get('gen') == gen]
+        clear_spare(close=False)
         log('agy pid %d exited with %s%s' % (proc.pid, code, ', stderr:\n  ' + tail if tail else ''))
         for slot in waiting:
             slot['error'] = AgyError('agy 退出了（代码 %s）' % code)
@@ -1201,6 +1205,7 @@ class Agy:
             return bool(self.pending) or self.init_lock.locked()
 
     def stop(self, reason):
+        clear_spare(close=False)
         with self.lock:
             proc, self.proc = self.proc, None
             self.ready = False
@@ -1883,19 +1888,32 @@ class Chat:
             elif self.session_id:
                 self.load()
             else:
-                params = {'cwd': self.cwd, 'mcpServers': []}
                 prompt = launch.data.get('appendSystemPrompt', '').strip()
-                if prompt:
-                    params['_meta'] = {'antigravity': {'systemPrompt': {'append': prompt}}}
-                os.makedirs(self.cwd, exist_ok=True)
-                result = agy.request('session/new', params, timeout=90) or {}
-                if not result.get('sessionId'):
-                    raise AgyError('agy 没有建立对话')
+                sp = claim_spare(gen, self.cwd, prompt)
+                if sp is not None:
+                    result = sp['result']
+                    sid, sp_model, sp_mode = sp['sid'], sp['model'], sp['mode']
+                    kind = 'claimed warm'
+                else:
+                    params = {'cwd': self.cwd, 'mcpServers': []}
+                    if prompt:
+                        params['_meta'] = {'antigravity': {'systemPrompt': {'append': prompt}}}
+                    os.makedirs(self.cwd, exist_ok=True)
+                    result = agy.request('session/new', params, timeout=90) or {}
+                    sid = result.get('sessionId')
+                    if not sid:
+                        raise AgyError('agy 没有建立对话')
+                    sp_model = sp_mode = None
+                    kind = 'new'
                 with self.lock:
-                    self.session_id = result['sessionId']
+                    self.session_id = sid
                     self.loaded = gen
                     self.transcript = Transcript()
                     self.took(result)
+                    if sp_model:
+                        self.agy_model = sp_model
+                    if sp_mode:
+                        self.agy_mode = sp_mode
                 index_chat_session(self, self.session_id)
                 with agy.lock:
                     early = agy.early.pop(self.session_id, [])
@@ -1903,7 +1921,7 @@ class Chat:
                     self.update(u)
                 with chats_lock:
                     loose.pop(self.session_id, None)
-                log('chat %s: new session %s in %s' % (self.key[:8], self.session_id, self.cwd))
+                log('chat %s: %s session %s in %s' % (self.key[:8], kind, self.session_id, self.cwd))
             # A level picked with agy's own model: that model at this level.
             base = self.model or (split_model(self.agy_model or '')[0] if self.effort else None)
             want = model_id_for(base, self.effort)
@@ -2294,9 +2312,115 @@ def reaper():
                 loose.pop(sid, None)
 
 
-def warm():
-    """agy started ahead (once signed in) when the app opens a conversation, unless it could not be lately,
-    and its first session made ahead too (prime)."""
+spare_lock = threading.Lock()
+_spare = None
+
+
+def _discard_spare(sp, close=True):
+    """Closes and deletes an unused spare session (never called while holding spare_lock)."""
+    if sp is None:
+        return
+    sid = sp.get('sid')
+    if not sid:
+        return
+    if close and agy.alive() and agy.gen == sp.get('gen'):
+        try:
+            agy.request('session/close', {'sessionId': sid}, timeout=10)
+        except (AgyError, RpcError):
+            pass
+    with agy.lock:
+        early = agy.early.pop(sid, [])
+    for u in early:
+        if u.get('sessionUpdate') == 'available_commands_update':
+            remember_commands([c.get('name') for c in u.get('availableCommands') or [] if isinstance(c, dict) and c.get('name')])
+    remove_session_files(sid, remember=False)
+
+
+def clear_spare(close=True):
+    global _spare
+    with spare_lock:
+        sp, _spare = _spare, None
+    _discard_spare(sp, close=close)
+
+
+def claim_spare(gen, cwd, append_prompt):
+    """Claims the pooled spare session if it matches the active agy gen, cwd, and system prompt;
+    any mismatched spare session is discarded asynchronously."""
+    global _spare
+    with spare_lock:
+        sp, _spare = _spare, None
+    if sp is None:
+        return None
+    if sp['gen'] == gen and sp['cwd'] == cwd and sp['append'] == append_prompt:
+        return sp
+    threading.Thread(target=_discard_spare, args=(sp, True), daemon=True).start()
+    return None
+
+
+def _configure_spare(sp, model=None, effort=None, mode=None):
+    """Applies model/effort/mode to a spare session before it is published for claiming."""
+    sp_model, sp_mode = sp['model'], sp['mode']
+    base = model or (split_model(sp_model or '')[0] if effort else None)
+    want = model_id_for(base, effort)
+    if want and want != sp_model:
+        try:
+            agy.request('session/set_model', {'sessionId': sp['sid'], 'modelId': want}, timeout=30)
+            sp_model = want
+        except (AgyError, RpcError):
+            pass
+    want_mode = 'default' if mode == BYPASS else APP_MODES.get(mode or '')
+    if want_mode and want_mode != sp_mode:
+        try:
+            agy.request('session/set_mode', {'sessionId': sp['sid'], 'modeId': want_mode}, timeout=30)
+            sp_mode = want_mode
+        except (AgyError, RpcError):
+            pass
+    sp['model'], sp['mode'] = sp_model, sp_mode
+
+
+def _warm_saved_session(data):
+    """Preloads a saved conversation into the running agy so the first prompt skips session/load."""
+    session_id = data.get('sessionId')
+    if not safe_id(session_id):
+        return
+    chat_key = data.get('chat')
+    if chat_key:
+        chat = chat_for(chat_key, session_id)
+    else:
+        chat = chat_of_session(session_id)
+        if chat is None:
+            with chats_lock:
+                chat = loose.setdefault(session_id, Chat(None, session_id))
+    with chat.lock:
+        if chat.deleted or chat.running or chat.prompts:
+            return
+        if chat.loaded == agy.gen and agy.alive():
+            already = True
+        else:
+            already = False
+        raw_cwd = data.get('cwd')
+        if raw_cwd and chat.loaded is None:
+            cand = os.path.expanduser(str(raw_cwd))
+            if os.path.isdir(cand):
+                chat.cwd = cand
+        if data.get('model') is not None:
+            chat.model = data.get('model') or None
+        if data.get('effort') is not None:
+            chat.effort = data.get('effort') or None
+        if data.get('mode') is not None:
+            chat.mode = data.get('mode') or None
+    if not already and session_row(session_id) is None:
+        return
+    try:
+        chat.ready_session()
+    except (AgyError, RpcError, OSError) as e:
+        log('chat %s: preload skipped: %s' % ((chat.key or session_id)[:8], e))
+
+
+def warm(data=None):
+    """agy started ahead (once signed in) when the app opens a conversation, unless it could not be
+    lately: a saved session is preloaded in the background, and a new one prepares a warm spare."""
+    data = data if isinstance(data, dict) else {}
     agy.used = time.time()
     if not os.path.exists(agy_path()) or not signed_in() or time.time() < agy.retry_at:
         return
@@ -2305,40 +2429,77 @@ def warm():
     except (AgyError, RpcError) as e:
         log('agy not started ahead: %s' % e)
         return
-    prime()
-
-
-def prime():
-    """The first session a new agy makes takes seconds (1.2 to 2.7 s measured on the phone with no network,
-    3 to 5 s in the app signed in with Google, which makes its first connections then) and the next ones a
-    fraction of that: one is made ahead and deleted at once, as for the models,
-    so a conversation's first message does not wait for it. A no-op once this agy has made a session."""
-    if agy.primed_gen == agy.gen or not models_lock.acquire(blocking=False):
+    session_id = data.get('sessionId')
+    if session_id and safe_id(session_id):
+        _warm_saved_session(data)
         return
-    sid = None
+    prime(cwd=data.get('cwd'), model=data.get('model') or None,
+          effort=data.get('effort') or None, mode=data.get('mode') or None)
+
+
+def prime(cwd=None, model=None, effort=None, mode=None):
+    """Prepares a warm spare session ahead of a new conversation's first message (and primes agy's
+    first slow session/new on startup). Reuses an existing matching spare session if one is ready."""
+    global _spare
+    if not models_lock.acquire(blocking=False):
+        return
+    target_cwd = os.path.expanduser(str(cwd)) if cwd else DEFAULT_CWD
+    append_prompt = launch.data.get('appendSystemPrompt', '').strip()
+    sp = None
+    created = False
     try:
-        if agy.primed_gen == agy.gen:
+        gen = agy.gen
+        with spare_lock:
+            existing = _spare
+            if existing is not None and existing['gen'] == gen and existing['cwd'] == target_cwd and existing['append'] == append_prompt:
+                sp = existing
+                _spare = None
+            elif existing is not None:
+                _spare = None
+            else:
+                existing = None
+        if existing is not None and sp is None:
+            _discard_spare(existing, close=True)
+        if sp is None:
+            was_primed = (agy.primed_gen == gen)
+            os.makedirs(target_cwd, exist_ok=True)
+            params = {'cwd': target_cwd, 'mcpServers': []}
+            if append_prompt:
+                params['_meta'] = {'antigravity': {'systemPrompt': {'append': append_prompt}}}
+            began = time.time()
+            result = agy.request('session/new', params, timeout=90) or {}
+            sid = result.get('sessionId')
+            keep_models(result.get('models'))
+            if not was_primed:
+                log('agy primed: its first session took %.1fs' % (time.time() - began))
+            if not sid:
+                return
+            created = True
+            sp = {
+                'gen': gen,
+                'sid': sid,
+                'cwd': target_cwd,
+                'append': append_prompt,
+                'result': result,
+                'model': (result.get('models') or {}).get('currentModelId'),
+                'mode': (result.get('modes') or {}).get('currentModeId'),
+            }
+        _configure_spare(sp, model=model, effort=effort, mode=mode)
+        if not agy.alive() or agy.gen != sp['gen'] or agy.restart_reason:
+            _discard_spare(sp, close=agy.alive())
+            sp = None
             return
-        os.makedirs(DEFAULT_CWD, exist_ok=True)
-        began = time.time()
-        result = agy.request('session/new', {'cwd': DEFAULT_CWD, 'mcpServers': []}, timeout=90) or {}
-        sid = result.get('sessionId')
-        keep_models(result.get('models'))
-        log('agy primed: its first session took %.1fs' % (time.time() - began))
+        with spare_lock:
+            replaced, _spare = _spare, sp
+            sp = None
+        if replaced is not None:
+            _discard_spare(replaced, close=True)
     except (AgyError, RpcError, OSError) as e:
-        log('agy not primed: %s' % e)
+        if created or agy.primed_gen != agy.gen:
+            log('agy not primed: %s' % e)
     finally:
-        if sid:
-            try:
-                agy.request('session/close', {'sessionId': sid}, timeout=10)
-            except (AgyError, RpcError):
-                pass
-            with agy.lock:
-                early = agy.early.pop(sid, [])
-            for u in early:
-                if u.get('sessionUpdate') == 'available_commands_update':
-                    remember_commands([c.get('name') for c in u.get('availableCommands') or [] if isinstance(c, dict) and c.get('name')])
-            remove_session_files(sid, remember=False)
+        if sp is not None:
+            _discard_spare(sp, close=agy.alive())
         models_lock.release()
 
 
@@ -3540,6 +3701,7 @@ class VoiceDictator:
         self.used = 0.0
         self.busy = False
         self.active = None  # dict for the active dictation session
+        self.warm_retry_at = 0.0
 
     def _alive(self):
         return self.proc is not None and self.proc.poll() is None and self.fd is not None
@@ -3728,13 +3890,17 @@ class VoiceDictator:
     def warm(self):
         if not os.path.exists(agy_path()) or not os.path.exists(TOKEN_FILE):
             return
+        if time.time() < self.warm_retry_at:
+            return
         # Let agy acp finish its cold-start prime first so both agy processes don't fight for CPU/IO.
         deadline = time.time() + 6.0
         while time.time() < deadline and agy.primed_gen != agy.gen and signed_in():
             time.sleep(0.2)
         try:
             self.ensure(timeout=20)
+            self.warm_retry_at = 0.0
         except AgyError as e:
+            self.warm_retry_at = time.time() + VOICE_IDLE_STOP
             log('voice: warm failed: %s' % e)
 
     def _wait_idle(self, timeout=3.0):
@@ -4133,8 +4299,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {'ok': True, 'sessionId': chat.session_id})
 
     def post_open(self, data):
-        # A conversation was opened: agy is made ready for it (started, if it is not).
-        threading.Thread(target=warm, daemon=True).start()
+        # A conversation was opened: agy is made ready for it (saved session preloaded, or new
+        # conversation given a warm spare session).
+        threading.Thread(target=warm, args=(data if isinstance(data, dict) else {},), daemon=True).start()
         self.reply(200, {'ok': True})
 
     def post_launch(self, data):

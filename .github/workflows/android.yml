@@ -15,6 +15,7 @@ jobs:
           python3 -I code/src/test/python/test_bridge_accounts.py
           python3 -I code/src/test/python/test_bridge_wakeup.py
           python3 -I code/src/test/python/test_bridge_proxy.py
+          python3 -I code/src/test/python/test_bridge_warm.py
       - name: Userland id
         run: echo "RUNTIME_ID=$(cat code/runtime/*.sh | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
       - uses: actions/cache@v4

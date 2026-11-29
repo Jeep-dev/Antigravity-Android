@@ -310,16 +310,18 @@ final class Sender extends Part {
         });
     }
 
-    /** A new conversation's agy (the bridge's spare) is made ready, so its first message
-     *  does not wait for one to start. A saved conversation's starts only when a message is sent. */
+    /** Tells the bridge which conversation is open so agy is ready ahead of the first message:
+     *  a new conversation prepares a warm spare session, and a saved one preloads in the background. */
     void opened(Chat chat) {
-        if (chat == null || chat.sessionId != null) return;
+        if (chat == null || chat.running || !app.link.linked) return;
         warmedAt = android.os.SystemClock.uptimeMillis();
         bridge.post("/open", obj("chat", chat.key, "sessionId", chat.sessionId, "cwd", chat.cwd,
-                "model", agent.model.isEmpty() ? null : agent.model, "effort", agent.effort.isEmpty() ? null : agent.effort), null);
+                "model", agent.model.isEmpty() ? null : agent.model,
+                "effort", agent.effort.isEmpty() ? null : agent.effort,
+                "mode", agent.mode.isEmpty() ? null : agent.mode), null);
     }
 
-    /** Something is being written in a new conversation: its agy gets ready meanwhile
+    /** Something is being written in a conversation: its agy gets ready meanwhile
      *  (opened), at most every 20 s. */
     void warm() {
         if (!app.link.linked || app.current == null || app.current.running) return;
