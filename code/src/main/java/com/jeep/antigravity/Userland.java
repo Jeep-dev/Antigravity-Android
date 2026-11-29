@@ -194,12 +194,23 @@ final class Userland {
             File f = new File(rootfs, linkDir);
             if (f.isDirectory() && !java.nio.file.Files.isSymbolicLink(f.toPath())) return true;
         }
-        return false;
+        // Half-cleaned state (e.g. a previous migration failed mid-way): usr exists without bin/lib.
+        return new File(rootfs, "usr").exists()
+                && (!new File(rootfs, "bin").exists() || !new File(rootfs, "lib").exists());
     }
 
-    private void cleanOsDirs() {
-        for (String name : new String[]{"bin", "sbin", "lib", "lib64", "usr", "etc", "var", "opt", "run", "boot", "media", "mnt", "srv"}) {
-            delete(new File(rootfs, name));
+    private void cleanOsDirs() throws IOException {
+        // Old rootfs directories can contain uid=0 files created inside chroot (apk/apt/agy),
+        // which the app UID cannot remove or write into directly.
+        String root = rootfs.getCanonicalPath();
+        StringBuilder sb = new StringBuilder();
+        sb.append("ROOTFS=").append(shellQuote(root)).append('\n');
+        sb.append("for d in bin sbin lib lib64 usr etc var opt run boot media mnt srv; do\n");
+        sb.append("  rm -rf \"$ROOTFS/$d\"\n");
+        sb.append("done\n");
+        sb.append("chown ").append(android.os.Process.myUid()).append(':').append(android.os.Process.myUid()).append(" \"$ROOTFS\"\n");
+        if (suCapture(sb.toString(), 30) == null) {
+            throw new IOException("清理旧运行环境失败：请授予 Root 权限");
         }
     }
 
