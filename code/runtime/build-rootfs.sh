@@ -34,12 +34,16 @@ if [ "$host" = "$ARCH" ]; then
     debootstrap --variant=minbase --arch="$DEB_ARCH" --include="$PACKAGES" \
         "$DEBIAN" "$root" "$MIRROR" ${SCRIPT:+"$SCRIPT"}
 else
-    qemu_bin=$(command -v "qemu-${QEMU_ARCH}-static")
     debootstrap --variant=minbase --arch="$DEB_ARCH" --foreign --include="$PACKAGES" \
         "$DEBIAN" "$root" "$MIRROR" ${SCRIPT:+"$SCRIPT"}
-    cp "$qemu_bin" "$root/usr/bin/"
+    copied_qemu=""
+    if ! grep -q 'flags:.*F' "/proc/sys/fs/binfmt_misc/qemu-${QEMU_ARCH}" 2>/dev/null; then
+        qemu_bin=$(command -v "qemu-${QEMU_ARCH}-static")
+        cp "$qemu_bin" "$root/usr/bin/"
+        copied_qemu="$root/usr/bin/$(basename "$qemu_bin")"
+    fi
     chroot "$root" /debootstrap/debootstrap --second-stage
-    rm -f "$root/usr/bin/$(basename "$qemu_bin")"
+    [ -n "$copied_qemu" ] && rm -f "$copied_qemu"
 fi
 
 cat > "$root/etc/apt/sources.list" <<EOF

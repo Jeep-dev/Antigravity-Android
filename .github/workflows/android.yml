@@ -27,7 +27,7 @@ jobs:
         if: steps.userland.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y debootstrap qemu-user-static binfmt-support xz-utils
+          sudo apt-get install -y debootstrap qemu-user-binfmt xz-utils
       - name: Build the userland (Debian, Python)
         if: steps.userland.outputs.cache-hit != 'true'
         run: |
