@@ -30,7 +30,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 /**
- * The Linux userland agy runs in, inside this app: Alpine (with Python, git and the tools agy's
+ * The Linux userland agy runs in, inside this app: Debian (with Python, git and the tools agy's
  * commands use) run directly in the phone's Linux kernel via root chroot (no proot / ptrace);
  * agy itself is downloaded into it by agy-update. Built by code/runtime/*.sh in CI; the userland
  * (rootfs.tar.xz) is downloaded from where CI published it (assets/runtime/rootfs.url), once per
@@ -151,6 +151,12 @@ final class Userland {
         if (!inApk) fetch(read(assets.open("runtime/rootfs.url")).trim(), read(assets.open("runtime/rootfs.sha256")).trim(), download, status);
         mkdirs(tmp);
         marker().delete();
+        if (needsCleanOsDirs()) {
+            // Switching from Alpine (real /bin,/lib dirs + musl agy) to usrmerge Debian requires
+            // removing old OS directories first; /root, /home, and /tmp stay intact.
+            status.accept("清理旧运行环境…");
+            cleanOsDirs();
+        }
         long total = inApk ? assetLength(assets, "runtime/rootfs.tar.xz") : download.length();
         long[] done = {0};
         int[] shown = {-1};
@@ -174,6 +180,26 @@ final class Userland {
         mkdirs(new File(rootfs, "opt/agyapp"));
         try (OutputStream out = new FileOutputStream(marker())) {
             out.write(id.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private boolean needsCleanOsDirs() {
+        if (!rootfs.isDirectory()) return false;
+        if (new File(rootfs, "etc/alpine-release").exists()
+                || new File(rootfs, "lib/ld-musl-aarch64.so.1").exists()
+                || new File(rootfs, "lib/ld-musl-x86_64.so.1").exists()) {
+            return true;
+        }
+        for (String linkDir : new String[]{"bin", "sbin", "lib", "lib64"}) {
+            File f = new File(rootfs, linkDir);
+            if (f.isDirectory() && !java.nio.file.Files.isSymbolicLink(f.toPath())) return true;
+        }
+        return false;
+    }
+
+    private void cleanOsDirs() {
+        for (String name : new String[]{"bin", "sbin", "lib", "lib64", "usr", "etc", "var", "opt", "run", "boot", "media", "mnt", "srv"}) {
+            delete(new File(rootfs, name));
         }
     }
 
@@ -578,7 +604,7 @@ final class Userland {
     /**
      * Writes the host helper script that enters an isolated mount namespace (unshare -m),
      * bind-mounts Linux virtual filesystems and Android host directories with real root
-     * permissions, and execs into the Alpine rootfs via kernel chroot.
+     * permissions, and execs into the Debian rootfs via kernel chroot.
      */
     private void writeChrootExec() throws IOException {
         String script = "#!/system/bin/sh\n"
@@ -601,21 +627,29 @@ final class Userland {
                 + "fi\n"
                 + "\n"
                 + "# Fail-closed mount namespace isolation: Android's /data is a shared mount group,\n"
-                + "# and toybox's mount does NOT recursively apply rslave/rprivate. Use Alpine's musl\n"
-                + "# busybox (or KSU busybox) to execute real MS_REC|MS_SLAVE + MS_REC|MS_PRIVATE\n"
+                + "# and toybox's mount does NOT recursively apply rslave/rprivate. Use static busybox\n"
+                + "# (or KSU/APatch/Magisk busybox, or legacy musl busybox) for real MS_REC|MS_SLAVE + MS_REC|MS_PRIVATE\n"
                 + "# before creating any bind mounts under $ROOTFS.\n"
-                + "LD=\"$ROOTFS/lib/ld-musl-aarch64.so.1\"\n"
-                + "[ -x \"$LD\" ] || LD=\"$ROOTFS/lib/ld-musl-x86_64.so.1\"\n"
-                + "BB=\"$ROOTFS/bin/busybox\"\n"
-                + "if [ -x \"$LD\" ] && [ -x \"$BB\" ]; then\n"
-                + "  \"$LD\" \"$BB\" mount --make-rslave /\n"
-                + "  \"$LD\" \"$BB\" mount --make-rprivate /\n"
-                + "elif [ -x /data/adb/ksu/bin/busybox ]; then\n"
-                + "  /data/adb/ksu/bin/busybox mount --make-rslave /\n"
-                + "  /data/adb/ksu/bin/busybox mount --make-rprivate /\n"
+                + "BB=\"\"\n"
+                + "for cand in \"$ROOTFS/usr/bin/busybox\" \"$ROOTFS/bin/busybox\" /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do\n"
+                + "  if [ -x \"$cand\" ] && \"$cand\" true 2>/dev/null; then\n"
+                + "    BB=\"$cand\"\n"
+                + "    break\n"
+                + "  fi\n"
+                + "done\n"
+                + "if [ -n \"$BB\" ]; then\n"
+                + "  \"$BB\" mount --make-rslave /\n"
+                + "  \"$BB\" mount --make-rprivate /\n"
                 + "else\n"
-                + "  echo 'chroot-exec: no busybox available for recursive mount isolation' >&2\n"
-                + "  exit 1\n"
+                + "  LD=\"$ROOTFS/lib/ld-musl-aarch64.so.1\"\n"
+                + "  [ -x \"$LD\" ] || LD=\"$ROOTFS/lib/ld-musl-x86_64.so.1\"\n"
+                + "  if [ -x \"$LD\" ] && [ -x \"$ROOTFS/bin/busybox\" ]; then\n"
+                + "    \"$LD\" \"$ROOTFS/bin/busybox\" mount --make-rslave /\n"
+                + "    \"$LD\" \"$ROOTFS/bin/busybox\" mount --make-rprivate /\n"
+                + "  else\n"
+                + "    echo 'chroot-exec: no busybox available for recursive mount isolation' >&2\n"
+                + "    exit 1\n"
+                + "  fi\n"
                 + "fi\n"
                 + "\n"
                 + "bind_dir() {\n"

@@ -2,7 +2,7 @@
 
 在 Android 手机上直接用 Google 的 [Antigravity CLI](https://antigravity.google/docs/cli/)（`agy`）的 App，不需要 Termux。
 
-App 自带一个小型 Linux 环境（Alpine + Python + proot），`agy` 就跑在里面；界面是原生 Android 控件，不是 WebView，滚动和选字都是系统自己的。界面和交互沿用 [ClaudeCode-Android](https://github.com/Jeep-dev/ClaudeCode-Android) 和 [PiAgent-Android](https://github.com/Jeep-dev/PiAgent-Android)。
+App 自带一个小型 Linux 环境（Debian + Python + chroot），`agy` 就跑在里面；界面是原生 Android 控件，不是 WebView，滚动和选字都是系统自己的。界面和交互沿用 [ClaudeCode-Android](https://github.com/Jeep-dev/ClaudeCode-Android) 和 [PiAgent-Android](https://github.com/Jeep-dev/PiAgent-Android)。
 
 <p>
   <img src="docs/screenshots/hero.png" width="24%" alt="新对话">
@@ -26,7 +26,7 @@ App 自带一个小型 Linux 环境（Alpine + Python + proot），`agy` 就跑�
 - **附件**：图片直接发给模型，其他文件存进工作目录。
 - **斜杠命令**：`/model`、`/effort`、`/mode`、`/folder`、`/find`、`/name` 由 App 处理；`/goal`、`/plan`、`/compact`、`/browser` 等，以及技能，照原样交给 `agy`。
 - **扩展**：技能（`~/.gemini/config/skills`）在 App 里新建和编辑；MCP 服务器（`mcp_config.json`）和 `agy` 的 `settings.json` 可以直接编辑。
-- **终端**：内置终端（基于 Termux 的终端组件），可以 `apk add` 装软件，或者直接运行 `agy`。
+- **终端**：内置终端（基于 Termux 的终端组件），可以 `apt install` 装软件，或者直接运行 `agy`。
 - **语音输入**、几套配色（浅色和深色，深色可以用纯黑）。
 
 ## 安装

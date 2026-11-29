@@ -23,7 +23,12 @@ jobs:
         with:
           path: userland
           key: userland-${{ env.RUNTIME_ID }}
-      - name: Build the userland (Alpine, Python)
+      - name: Install userland build tools
+        if: steps.userland.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debootstrap qemu-user-static binfmt-support xz-utils
+      - name: Build the userland (Debian, Python)
         if: steps.userland.outputs.cache-hit != 'true'
         run: |
           mkdir -p userland
@@ -41,7 +46,7 @@ jobs:
           else
             gh release create "$tag" userland/rootfs.tar.xz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --prerelease --title "Antigravity app userland $RUNTIME_ID" \
-              --notes "Alpine with Python and git, downloaded by the Antigravity app on first launch (agy itself is downloaded from Google then)."
+              --notes "Debian with Python and git, downloaded by the Antigravity app on first launch (agy itself is downloaded from Google then)."
           fi
       - name: Put the userland's address in the app
         run: |

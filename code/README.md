@@ -8,15 +8,15 @@ Protocol (`agy acp`).
 
 ## How it works
 
-- The app carries its own Linux userland: Alpine (bash, Python, git, ripgrep, fd, curl), packed as
-  `assets/runtime/rootfs.tar.xz` by `runtime/build-rootfs.sh`, and Termux's proot
-  (`runtime/fetch-proot.sh`). Both are built in CI (cached by the scripts' hash). agy is not in it: on
-  first launch the app runs the userland's `agy-update`, which does what Google's installer does
-  (the release manifest for linux arm64 musl, the build it names, checked against its SHA-512),
-  streamed to disk, as `/usr/local/bin/agy`; agy updates itself after that (`agy update` too). On
-  first launch, or after an update that brings a new userland, the app unpacks it into its files
-  (over what is there: `/root` and packages added with `apk add` stay). targetSdk is 28 so the app
-  may run programs from its own files, as Termux does.
+- The app carries its own Linux userland: Debian (bash, Python, git, ripgrep, fd, curl), packed as
+  `assets/runtime/rootfs.tar.xz` by `runtime/build-rootfs.sh`. Built in CI (cached by the scripts'
+  hash). agy is not in it: on first launch the app runs the userland's `agy-update`, which does what
+  Google's installer does (the release manifest for linux arm64, the build it names, checked against
+  its SHA-512), streamed to disk, as `/usr/local/bin/agy`; agy updates itself after that
+  (`agy update` too). On first launch, or after an update that brings a new userland, the app
+  unpacks it into its files (over what is there: `/root` and packages added with `apt install`
+  stay; migrating from an older Alpine userland clears old OS directories while keeping `/root`).
+  targetSdk is 28 so the app may run programs from its own files, as Termux does.
 - `BridgeService`, a foreground service holding a wake lock, runs `assets/bridge.py` under proot as
   root of the userland; it listens on a Unix socket, `~/.agyapp/bridge.sock` in the userland (in this
   app's own files, mode 0600), not on a port: no other app can reach it, so requests carry no token.

@@ -1,19 +1,21 @@
 #!/bin/sh
-# Builds the Linux userland the app runs agy in: Alpine with Python, git and a few packages, packed as
-# one tar.xz (unpacked by the app on first launch; agy itself is downloaded then, with agy-update).
-# usage: build-rootfs.sh <aarch64|x86_64> <out.tar.xz>   (as root: apk sets file owners)
+# Builds the Linux userland the app runs agy in: Debian (trixie) with Python, git and a few
+# packages, packed as one tar.xz (unpacked by the app on first launch; agy itself is downloaded
+# then, with agy-update).
+# usage: build-rootfs.sh <aarch64|x86_64> <out.tar.xz>   (as root: debootstrap sets file owners)
 set -eu
 ARCH=$1
 OUT=$(realpath "$2")
-ALPINE=3.24
-ALPINE_RELEASE=3.24.2
-PACKAGES="bash python3 git ripgrep fd libgcc libstdc++ curl less ca-certificates tzdata"
-MIRROR=https://dl-cdn.alpinelinux.org/alpine
-# What the app's apk installs from later (fast from China, works anywhere).
-APP_MIRROR=https://mirrors.aliyun.com/alpine
+DEBIAN=trixie
+PACKAGES="bash,python3,git,ripgrep,fd-find,curl,less,ca-certificates,tzdata,busybox-static,procps,openssh-client"
+MIRROR=https://deb.debian.org/debian
+# What the app's apt installs from later (fast from China, works anywhere).
+APP_MIRROR=https://mirrors.aliyun.com/debian
+APP_SEC_MIRROR=https://mirrors.aliyun.com/debian-security
 
 case $ARCH in
-    aarch64|x86_64) ;;
+    aarch64) DEB_ARCH=arm64; QEMU_ARCH=aarch64 ;;
+    x86_64) DEB_ARCH=amd64; QEMU_ARCH=x86_64 ;;
     *) echo "unknown arch $ARCH" >&2; exit 1 ;;
 esac
 
@@ -22,19 +24,43 @@ trap 'rm -rf "$work"' EXIT
 root=$work/root
 mkdir -p "$root"
 
-curl -fsSL "$MIRROR/v$ALPINE/releases/$ARCH/alpine-minirootfs-$ALPINE_RELEASE-$ARCH.tar.gz" | tar -xz -C "$root"
+SCRIPT=""
+if [ ! -e "/usr/share/debootstrap/scripts/$DEBIAN" ] && [ -e /usr/share/debootstrap/scripts/sid ]; then
+    SCRIPT=/usr/share/debootstrap/scripts/sid
+fi
 
-# apk for this machine, installing packages for $ARCH without running them.
 host=$(uname -m)
-curl -fsSL "$MIRROR/v$ALPINE/main/$host/APKINDEX.tar.gz" | tar -xzO APKINDEX > "$work/index"
-apkver=$(awk '/^P:apk-tools-static$/ {f=1} f && /^V:/ {print substr($0, 3); exit}' "$work/index")
-curl -fsSL "$MIRROR/v$ALPINE/main/$host/apk-tools-static-$apkver.apk" | tar -xz -C "$work" sbin/apk.static 2>/dev/null
-"$work/sbin/apk.static" --arch "$ARCH" --root "$root" --no-scripts --no-cache \
-    -X "$MIRROR/v$ALPINE/main" -X "$MIRROR/v$ALPINE/community" -U add $PACKAGES
+if [ "$host" = "$ARCH" ]; then
+    debootstrap --variant=minbase --arch="$DEB_ARCH" --include="$PACKAGES" \
+        "$DEBIAN" "$root" "$MIRROR" ${SCRIPT:+"$SCRIPT"}
+else
+    qemu_bin=$(command -v "qemu-${QEMU_ARCH}-static")
+    debootstrap --variant=minbase --arch="$DEB_ARCH" --foreign --include="$PACKAGES" \
+        "$DEBIAN" "$root" "$MIRROR" ${SCRIPT:+"$SCRIPT"}
+    cp "$qemu_bin" "$root/usr/bin/"
+    chroot "$root" /debootstrap/debootstrap --second-stage
+    rm -f "$root/usr/bin/$(basename "$qemu_bin")"
+fi
 
-printf '%s/v%s/main\n%s/v%s/community\n' "$APP_MIRROR" "$ALPINE" "$APP_MIRROR" "$ALPINE" > "$root/etc/apk/repositories"
-echo /bin/bash >> "$root/etc/shells"
-sed -i 's|^root:x:0:0:root:/root:/bin/sh$|root:x:0:0:root:/root:/bin/bash|' "$root/etc/passwd"
+cat > "$root/etc/apt/sources.list" <<EOF
+deb $APP_MIRROR $DEBIAN main contrib non-free non-free-firmware
+deb $APP_MIRROR $DEBIAN-updates main contrib non-free non-free-firmware
+deb $APP_SEC_MIRROR $DEBIAN-security main contrib non-free non-free-firmware
+EOF
+
+# Android's kernel restricts non-root socket/file access inside chroot, so apt's _apt sandbox user
+# cannot download packages reliably.
+mkdir -p "$root/etc/apt/apt.conf.d"
+cat > "$root/etc/apt/apt.conf.d/99android-chroot" <<'EOF'
+APT::Sandbox::User "root";
+EOF
+
+grep -qxF /bin/bash "$root/etc/shells" || echo /bin/bash >> "$root/etc/shells"
+sed -i 's|^\(root:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:\).*|\1/bin/bash|' "$root/etc/passwd"
+
+# Debian packages fd as fdfind; expose fd too for tools expecting it.
+mkdir -p "$root/usr/local/bin"
+ln -sf /usr/bin/fdfind "$root/usr/local/bin/fd"
 
 # agy is not in it: the app downloads Google's own build with agy-update on first launch (agy then
 # updates itself, as does `agy update`).
@@ -52,7 +78,7 @@ if not arch:
 def get(url):
     return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'agy-update'}), timeout=60)
 try:
-    with get('%s/manifests/linux_%s_musl.json' % (BASE, arch)) as r:
+    with get('%s/manifests/linux_%s.json' % (BASE, arch)) as r:
         manifest = json.load(r)
     url, sha512 = manifest['url'], manifest['sha512']
 except Exception as e:
@@ -98,6 +124,8 @@ print('installed agy %s' % manifest.get('version', ''), flush=True)
 UPDATE
 chmod 755 "$root/usr/local/bin/agy-update"
 
-rm -rf "$root/var/cache/apk/"*
+rm -rf "$root/var/cache/apt/archives/"*.deb "$root/var/cache/apt/archives/partial/"* "$root/var/lib/apt/lists/"*
+rm -rf "$root/dev/"* "$root/proc/"* "$root/sys/"* "$root/tmp/"* "$root/run/"*
+rm -f "$root/etc/resolv.conf"
 tar --numeric-owner --hard-dereference -C "$root" -cf - . | xz -T0 -6 > "$OUT"
 ls -l "$OUT"
