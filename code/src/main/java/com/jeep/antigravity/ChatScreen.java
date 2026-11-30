@@ -202,6 +202,20 @@ final class ChatScreen extends Part {
         main.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
         composer = app.box.buildComposer();
         main.addView(composer, Ui.fill());
+        placePlain();
+        final View boxView = composer;
+        boxView.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                boxView.getViewTreeObserver().removeOnPreDrawListener(this);
+                if (boxView != composer) return true;
+                int before = boxView.getPaddingBottom();
+                placePlain();
+                return boxView.getPaddingBottom() == before;
+            }
+        });
+        main.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (b - t != ob - ot || b != ob) v.post(this::placePlain);
+        });
         return main;
     }
 
@@ -290,12 +304,28 @@ final class ChatScreen extends Part {
         return b;
     }
 
+    /** Matches the plain-mode composer's bottom margin to the 16dp side margins (counting the system bar below it). */
+    void placePlain() {
+        if (immersive || composer == null) return;
+        View decor = app.getWindow().getDecorView();
+        int screenH = decor.getHeight();
+        if (screenH <= 0) return;
+        android.graphics.Rect visible = new android.graphics.Rect();
+        decor.getWindowVisibleDisplayFrame(visible);
+        if (visible.bottom <= 0) return;
+        int[] at = new int[2];
+        decor.getLocationOnScreen(at);
+        int belowFrame = Math.max(0, at[1] + screenH - visible.bottom);
+        boolean kb = belowFrame > screenH / 6;
+        int padBottom = kb ? dp(8) : Math.max(0, dp(16) - belowFrame);
+        if (composer.getPaddingBottom() != padBottom) composer.setPadding(dp(16), dp(4), dp(16), padBottom);
+    }
+
     /** Places what floats, and keeps the conversation clear of it, for the bars' sizes now. */
     void placeImmersive() {
         if (!immersive || composer == null) return;
-        // The buttons just under the status bar, and the box about as far from the bottom (or
-        // just above the keyboard).
-        int below = keyboard ? insetBottom + dp(8) : Math.max(insetBottom + dp(8), insetTop - dp(12));
+        // Same 16dp visual margin from the screen bottom as the sides (and 8dp above the keyboard) in both layouts.
+        int below = keyboard ? insetBottom + dp(8) : Math.max(insetBottom, dp(16));
         composer.setPadding(dp(16), dp(4), dp(16), below);
         if (app.drawer.drawerPanel != null) app.drawer.drawerPanel.setPadding(0, insetTop, 0, keyboard ? 0 : insetBottom);
         ((FrameLayout.LayoutParams) topButtons.getLayoutParams()).topMargin = insetTop;
