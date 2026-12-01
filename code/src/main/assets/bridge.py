@@ -35,7 +35,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 14  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 15  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -149,6 +149,36 @@ def write_json(path, data, mode=None, indent=2):
 def safe_id(session_id):
     return isinstance(session_id, str) and session_id not in ('.', '..') \
         and not session_id.startswith('.') and re.fullmatch(r'[\w.-]{1,80}', session_id) is not None
+
+
+wake_cond = threading.Condition()
+_wake_epoch = 0
+_wake_closing = False
+
+
+def wake_needed():
+    """True while agy or the bridge has active work that should keep the CPU awake."""
+    with agy.lock:
+        if agy.init_lock.locked():
+            return True
+        if any(s.get('method') != 'session/prompt' for s in agy.pending.values()):
+            return True
+    for chat in all_chats():
+        with chat.lock:
+            if chat.running and not chat.perms:
+                return True
+    with voice_dictator.lock:
+        if voice_dictator.active is not None:
+            return True
+    return False
+
+
+def wake_notify():
+    """Wakes any /wake stream listener so BridgeService updates its WakeLock immediately."""
+    global _wake_epoch
+    with wake_cond:
+        _wake_epoch += 1
+        wake_cond.notify_all()
 
 
 class Hub:
@@ -996,42 +1026,49 @@ class Agy:
     def ensure(self, timeout=90):
         """agy, started and initialized; AgyError when it cannot be."""
         self.used = time.time()
-        with self.init_lock:
-            with self.lock:
-                if self.alive() and self.ready:
-                    return
-                if not os.path.exists(agy_path()):
-                    raise AgyError('agy 还没装好：到「设置 → 关于」查看，或在终端里运行 agy-update')
-                if not self.alive():
-                    if time.time() < self.retry_at:
-                        raise AgyError('agy 刚才没能启动，稍后再试' + ('：' + self.last_error if self.last_error else ''))
-                    self.start()
-                proc, gen = self.proc, self.gen
-            try:
-                result = self.request('initialize', {
-                    'protocolVersion': 1,
-                    'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
-                    'clientInfo': {'name': 'antigravity-android', 'version': str(VERSION)}}, timeout=timeout)
-            except RpcError as e:
-                if self.proc is proc:
-                    self.stop('initialize refused')
-                raise AgyError('agy 没有接受连接：%s' % e)
-            except AgyError:
+        did_init = False
+        try:
+            with self.init_lock:
                 with self.lock:
-                    if self.failed_gen != gen:
-                        self.failed_gen = gen
-                        self.failures += 1
-                        self.retry_at = time.time() + min(300, 5 * 2 ** self.failures)
-                if self.proc is proc:
-                    self.stop('initialize failed')
-                raise
-            with self.lock:
-                if self.proc is proc and self.gen == gen:
-                    self.info = result if isinstance(result, dict) else {}
-                    self.ready = True
-                    self.failures = 0
-                    log('agy pid %d ready (%s %s)' % (proc.pid, (self.info.get('agentInfo') or {}).get('name', 'agy'),
-                                                     (self.info.get('agentInfo') or {}).get('version', '')))
+                    if self.alive() and self.ready:
+                        return
+                    if not os.path.exists(agy_path()):
+                        raise AgyError('agy 还没装好：到「设置 → 关于」查看，或在终端里运行 agy-update')
+                    did_init = True
+                    wake_notify()
+                    if not self.alive():
+                        if time.time() < self.retry_at:
+                            raise AgyError('agy 刚才没能启动，稍后再试' + ('：' + self.last_error if self.last_error else ''))
+                        self.start()
+                    proc, gen = self.proc, self.gen
+                try:
+                    result = self.request('initialize', {
+                        'protocolVersion': 1,
+                        'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
+                        'clientInfo': {'name': 'antigravity-android', 'version': str(VERSION)}}, timeout=timeout)
+                except RpcError as e:
+                    if self.proc is proc:
+                        self.stop('initialize refused')
+                    raise AgyError('agy 没有接受连接：%s' % e)
+                except AgyError:
+                    with self.lock:
+                        if self.failed_gen != gen:
+                            self.failed_gen = gen
+                            self.failures += 1
+                            self.retry_at = time.time() + min(300, 5 * 2 ** self.failures)
+                    if self.proc is proc:
+                        self.stop('initialize failed')
+                    raise
+                with self.lock:
+                    if self.proc is proc and self.gen == gen:
+                        self.info = result if isinstance(result, dict) else {}
+                        self.ready = True
+                        self.failures = 0
+                        log('agy pid %d ready (%s %s)' % (proc.pid, (self.info.get('agentInfo') or {}).get('name', 'agy'),
+                                                         (self.info.get('agentInfo') or {}).get('version', '')))
+        finally:
+            if did_init:
+                wake_notify()
 
     def start(self):
         """Starts a new agy (the caller holds the lock)."""
@@ -1102,6 +1139,7 @@ class Agy:
             slot['event'].set()
         for chat in all_chats():
             chat.agy_gone(gen, code, tail)
+        wake_notify()
 
     def dispatch(self, msg):
         if 'method' in msg and 'id' in msg:  # agy asks something
@@ -1123,6 +1161,8 @@ class Agy:
                 slot = self.pending.pop(msg['id'], None)
             if slot is None:
                 return
+            if slot.get('method') != 'session/prompt':
+                wake_notify()
             if 'error' in msg:
                 err = msg.get('error') or {}
                 slot['error'] = RpcError(err.get('code'), str(err.get('message') or err))
@@ -1174,13 +1214,17 @@ class Agy:
             proc = self.proc
             self.next += 1
             rid = self.next
-            slot = {'event': threading.Event(), 'gen': self.gen, 'id': rid, 'then': then}
+            slot = {'event': threading.Event(), 'gen': self.gen, 'id': rid, 'method': method, 'then': then}
             self.pending[rid] = slot
+        if method != 'session/prompt':
+            wake_notify()
         try:
             self.write({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params}, proc=proc)
         except Exception as e:
             with self.lock:
                 self.pending.pop(rid, None)
+            if method != 'session/prompt':
+                wake_notify()
             slot['error'] = e if isinstance(e, AgyError) else AgyError('发送请求失败：%s' % e)
             slot['event'].set()
             if then:
@@ -1193,6 +1237,8 @@ class Agy:
         if not slot['event'].wait(timeout):
             with self.lock:
                 self.pending.pop(slot['id'], None)
+            if method != 'session/prompt':
+                wake_notify()
             raise AgyError('agy %d 秒没有回应（%s）' % (timeout, method))
         if slot.get('error') is not None:
             raise slot['error']
@@ -1212,6 +1258,7 @@ class Agy:
         if proc is not None:
             log('agy pid %d stopped: %s' % (proc.pid, reason))
             end(proc, self.write_lock)
+        wake_notify()
 
     def restart_when_idle(self, reason):
         """Started again (with new settings, a new sign-in) once no reply runs; at once if none does."""
@@ -1570,6 +1617,7 @@ class Chat:
         self.used = time.time()
         self.turn_start = len(self.transcript.messages) if self.transcript is not None else 0
         hub.emit(self.key, 'state', {'running': True})
+        wake_notify()
         self.begin_turn()
         log('chat %s: reactive wakeup started (%s)' % ((self.key or '-')[:8], kind))
 
@@ -1726,6 +1774,7 @@ class Chat:
             log('chat %s: agy asks to run %s' % (self.key[:8], tool.get('name')))
             self.cc({'type': 'control_request', 'request_id': request_id, 'request': {
                 'subtype': 'can_use_tool', 'tool_use_id': tid, 'tool_name': tool.get('name') or 'tool', 'input': tool.get('input') or {}}})
+        wake_notify()
 
     def answer(self, request_id, allow):
         """The user's answer to agy's question: False when it is not asked any more."""
@@ -1735,6 +1784,7 @@ class Chat:
                 self.schedule_auto_finish()
         if found is None:
             return False
+        wake_notify()
         rid, options, tid = found
         kinds = ('allow_once', 'allow_always') if allow else ('reject_once', 'reject_always')
         pick = next((o for k in kinds for o in options if o.get('kind') == k), None)
@@ -1749,6 +1799,8 @@ class Chat:
         """Questions agy asked that no answer will come to now (the turn ended or was stopped)."""
         with self.lock:
             left, self.perms = self.perms, {}
+        if left:
+            wake_notify()
         for request_id, (rid, options, tid) in left.items():
             agy.respond(rid, {'outcome': {'outcome': 'cancelled'}})
             self.cc({'type': 'control_cancel_request', 'request_id': request_id})
@@ -1770,6 +1822,7 @@ class Chat:
             self.inserted = {}
             self.abandoned.clear()
             self.perms = {}
+        wake_notify()
         if was_running and not self.deleted and self.key:
             hub.emit(self.key, 'exit', {'code': code, 'running': True, 'stderr': stderr})
 
@@ -1817,6 +1870,7 @@ class Chat:
                 self.turn_start = len(self.transcript.messages) if self.transcript is not None else 0
             turn = self.turn
         hub.emit(self.key, 'state', {'running': True})
+        wake_notify()
         threading.Thread(target=self.deliver, args=(text, images, inserting, message_uuid, turn), daemon=True).start()
 
     def deliver(self, text, images, inserting, message_uuid, turn):
@@ -2119,6 +2173,7 @@ class Chat:
             save_history(*snap)
         if not deleted:
             self.cc(result)
+        wake_notify()
         if agy.restart_reason and not any(c.running for c in all_chats()) and not agy.busy():
             agy.stop(agy.restart_reason)
 
@@ -2136,6 +2191,7 @@ class Chat:
             self.abandoned.clear()
             sid = self.session_id
         self.drop_questions()
+        wake_notify()
         if sid:
             agy.notify('session/cancel', {'sessionId': sid})
 
@@ -4008,6 +4064,7 @@ class VoiceDictator:
             reader.start()
             with self.lock:
                 self.active = sess
+            wake_notify()
             try:
                 hub.emit('', 'voice', {'id': vid, 'state': 'connecting'})
                 self.ensure(timeout=20)
@@ -4079,6 +4136,7 @@ class VoiceDictator:
                 with self.lock:
                     if self.active is sess:
                         self.active = None
+                wake_notify()
                 self.busy = False
                 self.used = time.time()
 
@@ -4242,6 +4300,30 @@ class Handler(BaseHTTPRequestHandler):
     def get_health(self, q):
         self.reply(200, {'ok': True, 'version': VERSION, 'started': STARTED, 'home': HOME, 'defaultCwd': DEFAULT_CWD,
                          'agy': agy_path() if os.path.exists(agy_path()) else None})
+
+    def get_wake(self, q):
+        """Streams {"busy": true/false} lines on state change so BridgeService holds WakeLock only when active."""
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+        last_sent = None
+        try:
+            while not _wake_closing:
+                with wake_cond:
+                    epoch = _wake_epoch
+                busy = wake_needed()
+                if busy != last_sent:
+                    self.wfile.write((json.dumps({'busy': busy}) + '\n').encode('utf-8'))
+                    self.wfile.flush()
+                    last_sent = busy
+                with wake_cond:
+                    while not _wake_closing and _wake_epoch == epoch:
+                        wake_cond.wait(30)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def get_events(self, q):
         self.events(int(q.get('since') or 0), q.get('bridge'))
@@ -4493,7 +4575,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # Where each request goes: the path to the method answering it, given the query (GET) or the
     # body (POST). /upload is not here: its body is the file, read as it is streamed to disk.
-    GET = {'/health': get_health, '/events': get_events, '/image': get_image, '/sessions': get_sessions,
+    GET = {'/health': get_health, '/wake': get_wake, '/events': get_events, '/image': get_image, '/sessions': get_sessions,
            '/search': get_search, '/history': get_history, '/config': get_config, '/launch': get_launch,
            '/memory': get_memory, '/dirs': get_dirs, '/account': get_account, '/usage': get_usage}
     POST = {'/context': post_context, '/send': post_send, '/open': post_open, '/launch': post_launch,
@@ -4635,8 +4717,11 @@ def main():
     os.makedirs(DEFAULT_CWD, exist_ok=True)
 
     def shutdown(signum, _frame):
+        global _wake_closing
         try:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            _wake_closing = True
+            wake_notify()
             log('stop pid %d: signal %d' % (os.getpid(), signum))
             login.cancel()
             voice_dictator.stop('bridge shutdown')
