@@ -12,6 +12,11 @@ android {
         versionCode 8
         versionName '0.1.6-root'
         manifestPlaceholders = [appLabel: '@string/app_name']
+        if (System.getenv('AGY_LOCAL')) {
+            applicationIdSuffix '.local'
+            versionNameSuffix '-local'
+            manifestPlaceholders = [appLabel: 'Antigravity 本地版']
+        }
     }
     signingConfigs {
         release {
