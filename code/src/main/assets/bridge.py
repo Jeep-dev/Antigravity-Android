@@ -35,7 +35,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 15  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 16  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -46,6 +46,20 @@ def _fix_app_owner(path):
     if _APP_UID is not None and _APP_UID > 0 and os.geteuid() == 0:
         try:
             os.chown(path, _APP_UID, _APP_UID)
+        except OSError:
+            pass
+
+
+def _ensure_app_dirs_owner(paths=None):
+    """Restores app-UID ownership on /root and state dirs if a container package (e.g. systemd's
+    provision.conf) chowned /root back to root:0700 and blocked the Android app from traversing it."""
+    if _APP_UID is None or _APP_UID <= 0 or os.geteuid() != 0:
+        return
+    for path in (paths if paths is not None else (HOME, STATE_DIR)):
+        try:
+            st = os.stat(path)
+            if st.st_uid != _APP_UID or st.st_gid != _APP_UID:
+                os.chown(path, _APP_UID, _APP_UID)
         except OSError:
             pass
 GEMINI_DIR = os.path.join(HOME, '.gemini')
@@ -2347,6 +2361,7 @@ def reaper():
     tick = time.monotonic()
     while True:
         time.sleep(5)
+        _ensure_app_dirs_owner()
         now = time.monotonic()
         if now - tick > 20:
             log('bridge was paused for %ds (frozen by the system?)' % (now - tick - 5))
@@ -4594,6 +4609,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     def server_bind(self):
         """Over a socket file left by a bridge before (only one bridge runs: replace_running_bridge),
         readable by this app alone."""
+        _ensure_app_dirs_owner((HOME, STATE_DIR, os.path.dirname(self.server_address) or STATE_DIR))
         try:
             os.remove(self.server_address)
         except OSError:
@@ -4628,6 +4644,7 @@ def replace_running_bridge():
     import fcntl
     global _lock
     os.makedirs(STATE_DIR, exist_ok=True)
+    _ensure_app_dirs_owner()
     _lock = open(LOCK_FILE, 'a')
     deadline = time.time() + 12
     while True:
